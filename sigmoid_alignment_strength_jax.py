@@ -3,11 +3,11 @@
 import jax
 from jax import jit as jjit
 from jax import numpy as jnp
-from jax import vmap as jvmap
-from functools import partial
 
-
-low = 
+# sigmoid parameter list for current version with color, luminosity, and redshift
+# x0c, kc, low_c, high_c, x0L, kL, low_L, x0z, kz, low_z
+low = [1.0, 7.87, 0.149, 0.99, -0.407, 8.66, 0.11, 0.85, -8.06, 0.316]
+high = [1.0, 5.87, 0.349, 0.99, -0.407, 6.66, 0.31, 0.85, -8.06, 0.416]
 
 
 @jjit
@@ -86,10 +86,10 @@ def mu_color_luminosity_redshift(x, y, z, r_mag, z_mag, redshift, params=low):
     Parameters
     ----------
     x, y, z: positions of galaxies in the sample.
-    mag_r, mag_z: apparent magnitudes of galaxies from the r and z LSST bands.
+    r_mag, z_mag: apparent magnitudes of galaxies from the r and z LSST bands.
     redshift: redshift
     params: array of sigmoid paramters, in order: x0, k, y_low, y_high for the first sigmoid, followed by 
-            x0, k, y_low for the second
+            x0, k, y_low for the second, etc.
 
     Returns
     -------
@@ -116,9 +116,10 @@ def mu_color_luminosity_redshift(x, y, z, r_mag, z_mag, redshift, params=low):
 
 
 '''
+no redshift
 
 # params = np.array([1.1, 4.5, 0.0, 1.0, -1.7, 1.5, 0.3, 1.0])
-def mu_color_luminosity(x, y, z, r_mag, z_mag, params):
+def mu_color_luminosity(x, y, z, r_mag, z_mag, params=params):
     """
     Find the alignment strength based on r-z color & luminosity.
 
@@ -135,7 +136,7 @@ def mu_color_luminosity(x, y, z, r_mag, z_mag, params):
         The output of the compound sigmoid for these properties.
     """
 
-    log_luminosity = luminosity_from_mag(r_mag, x, y, z)
+    log_luminosity = luminosity_from_mag(r_mag, redshift, x, y, z)
     colorrz = r_mag - z_mag
 
     x0c, kc, low_c, high_c, x0L, kL, low_L = params
