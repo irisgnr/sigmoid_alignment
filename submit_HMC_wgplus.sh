@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH -J hmc_wgplus
 #SBATCH --partition=gpu
-#SBATCH --time=02:00:00
+#SBATCH --time=00:30:00
 #SBATCH --mem=10G
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
