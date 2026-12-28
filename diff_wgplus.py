@@ -22,7 +22,7 @@ from alignment_strengths import compound_sigmoid
 from astropy.cosmology import Cosmology
 from astropy.io import fits
 from multiprocessing import Pool
-from model import load_data, single_model, get_color_and_luminosity, occupation_and_randoms #align_and_project, 
+from model import load_data, single_model, occupation_and_randoms #align_and_project, 
 import time
 # from projection_jax import shapes_proj_2d_diff
 # from diff_correlations_sneh import compute_wgplus_sneh, compute_wgplus_with_randoms
@@ -80,7 +80,7 @@ def align_and_project_jax(key, data, mu):
     halo_x = data['x_host'][:]
     halo_y = data['y_host'][:]
     halo_z = data['z_host'][:]
-    x, y, z = data['x'][:], data['y'][:], data['z'][:]
+    x, y, z = data['x_nfw'][:], data['y_nfw'][:], data['z_nfw'][:]
     a = data['r50_disk'][:]
     b = data['b_over_a_disk'][:] * a
     c = data['c_over_a_disk'][:] * a
@@ -833,13 +833,28 @@ def compute_RR(pos_rand, rp_edges, pi_edges, r_max, n_sub=None, block=50_000, se
         RR += np.bincount(rb[valid] * n_pi + pb[valid], minlength=n_rp * n_pi)
     return RR.reshape(n_rp, n_pi), len(pos_rr)
 
-def build_W_numpy_old(pos, pos_rand, i_dd, j_dd, i_dr, j_dr, rp_edges, pi_edges):
+def build_W_window(pos, pos_rand, i_dd, j_dd, i_dr, j_dr, rp_edges, pi_edges):
+    n_gal, n_rp = len(pos), len(rp_edges) - 1
+    pi_width = pi_edges[-1] - pi_edges[0]
+    W1 = np.zeros(n_gal * n_rp); W2 = np.zeros(n_gal * n_rp)
+    for src, i_idx, j_idx, sign in [(pos, i_dd, j_dd, 1.0), (pos_rand, i_dr, j_dr, -1.0)]:
+        rb, pb, valid = pair_bins_np(src[i_idx], pos[j_idx], rp_edges, pi_edges)
+        i_idx, j_idx, rb = i_idx[valid], j_idx[valid], rb[valid]
+        counts = np.bincount(rb, minlength=n_rp)               # per r_p bin, whole window
+        phi = separation_angle_np(pos[j_idx], src[i_idx])      # angle at the shape galaxy (see 3)
+        w = np.where(np.isfinite(phi), sign * pi_width / counts[rb], 0.0)
+        flat = j_idx * n_rp + rb
+        W1 += np.bincount(flat, -w * np.cos(2 * phi), n_gal * n_rp)
+        W2 += np.bincount(flat, -w * np.sin(2 * phi), n_gal * n_rp)
+    return (jnp.asarray(W1.reshape(n_gal, n_rp), jnp.float32),
+            jnp.asarray(W2.reshape(n_gal, n_rp), jnp.float32))
+
+
+def build_W_numpy(pos, pos_rand, i_dd, j_dd, i_dr, j_dr, rp_edges, pi_edges):
     n_gal, n_rp, n_pi = len(pos), len(rp_edges) - 1, len(pi_edges) - 1
     dpi = pi_edges[1] - pi_edges[0]
     W1 = np.zeros(n_gal * n_rp)
     W2 = np.zeros(n_gal * n_rp)
-    W1_v2 = np.zeros(n_gal * n_rp)
-    W2_v2 = np.zeros(n_gal * n_rp)
 
     for pos_i_all, i_idx, j_idx, sign in [(pos, i_dd, j_dd, +1.0), (pos_rand, i_dr, j_dr, -1.0)]:
         rb, pb, valid = pair_bins_np(pos_i_all[i_idx], pos[j_idx], rp_edges, pi_edges)
@@ -847,9 +862,9 @@ def build_W_numpy_old(pos, pos_rand, i_dd, j_dd, i_dr, j_dr, rp_edges, pi_edges)
 
         counts = np.bincount(rb * n_pi + pb, minlength=n_rp * n_pi).reshape(n_rp, n_pi)
         phi = separation_angle_np(pos_i_all[i_idx], pos[j_idx])
-
         ok = np.isfinite(phi)
         w = np.where(ok, sign * dpi / counts[rb, pb], 0.0)
+
         flat = j_idx * n_rp + rb
         W1 += np.bincount(flat, -w * np.cos(2 * phi), n_gal * n_rp)
         W2 += np.bincount(flat, -w * np.sin(2 * phi), n_gal * n_rp)
@@ -857,43 +872,42 @@ def build_W_numpy_old(pos, pos_rand, i_dd, j_dd, i_dr, j_dr, rp_edges, pi_edges)
     return (jnp.asarray(W1.reshape(n_gal, n_rp), dtype=jnp.float32),
             jnp.asarray(W2.reshape(n_gal, n_rp), dtype=jnp.float32))
 
+# def build_W_numpy(pos, pos_rand, i_dd, j_dd, i_dr, j_dr, rp_edges, pi_edges, r_max, n_sub=None):
+#     n_gal, n_rp, n_pi = len(pos), len(rp_edges) - 1, len(pi_edges) - 1
+#     dpi = pi_edges[1] - pi_edges[0]
+#     N_g, N_r = len(pos), len(pos_rand)
 
-def build_W_numpy(pos, pos_rand, i_dd, j_dd, i_dr, j_dr, rp_edges, pi_edges, r_max, n_sub=None):
-    n_gal, n_rp, n_pi = len(pos), len(rp_edges) - 1, len(pi_edges) - 1
-    dpi = pi_edges[1] - pi_edges[0]
-    N_g, N_r = len(pos), len(pos_rand)
+#     # RR once, normalized by the number of randoms actually used
+#     RR, N_rr = compute_RR(pos_rand, rp_edges, pi_edges, r_max, n_sub=n_sub)
+#     rr_norm = RR / (N_rr * (N_rr - 1))
+#     inv_rr = np.where(rr_norm > 0, 1.0 / np.where(rr_norm > 0, rr_norm, 1.0), 0.0)
 
-    # RR once, normalized by the number of randoms actually used
-    RR, N_rr = compute_RR(pos_rand, rp_edges, pi_edges, r_max, n_sub=n_sub)
-    rr_norm = RR / (N_rr * (N_rr - 1))
-    inv_rr = np.where(rr_norm > 0, 1.0 / np.where(rr_norm > 0, rr_norm, 1.0), 0.0)
+#     W1 = np.zeros(n_gal * n_rp); W2 = np.zeros(n_gal * n_rp)          # old estimator
+#     W1_rr = np.zeros(n_gal * n_rp); W2_rr = np.zeros(n_gal * n_rp)    # RR estimator
 
-    W1 = np.zeros(n_gal * n_rp); W2 = np.zeros(n_gal * n_rp)          # old estimator
-    W1_rr = np.zeros(n_gal * n_rp); W2_rr = np.zeros(n_gal * n_rp)    # RR estimator
+#     for pos_i_all, i_idx, j_idx, kind in [(pos, i_dd, j_dd, "dd"), (pos_rand, i_dr, j_dr, "dr")]:
+#         rb, pb, valid = pair_bins_np(pos_i_all[i_idx], pos[j_idx], rp_edges, pi_edges)
+#         i_idx, j_idx, rb, pb = i_idx[valid], j_idx[valid], rb[valid], pb[valid]
+#         phi = separation_angle_np(pos_i_all[i_idx], pos[j_idx])
+#         ok = np.isfinite(phi)
+#         flat = j_idx * n_rp + rb
+#         c2, s2 = np.cos(2 * phi), np.sin(2 * phi)
 
-    for pos_i_all, i_idx, j_idx, kind in [(pos, i_dd, j_dd, "dd"), (pos_rand, i_dr, j_dr, "dr")]:
-        rb, pb, valid = pair_bins_np(pos_i_all[i_idx], pos[j_idx], rp_edges, pi_edges)
-        i_idx, j_idx, rb, pb = i_idx[valid], j_idx[valid], rb[valid], pb[valid]
-        phi = separation_angle_np(pos_i_all[i_idx], pos[j_idx])
-        ok = np.isfinite(phi)
-        flat = j_idx * n_rp + rb
-        c2, s2 = np.cos(2 * phi), np.sin(2 * phi)
+#         # old estimator: per-cell normalization by this term's own pair counts
+#         counts = np.bincount(rb * n_pi + pb, minlength=n_rp * n_pi).reshape(n_rp, n_pi)
+#         sign = 1.0 if kind == "dd" else -1.0
+#         w_old = np.where(ok, sign * dpi / counts[rb, pb], 0.0)
+#         W1 += np.bincount(flat, -w_old * c2, n_gal * n_rp)
+#         W2 += np.bincount(flat, -w_old * s2, n_gal * n_rp)
 
-        # old estimator: per-cell normalization by this term's own pair counts
-        counts = np.bincount(rb * n_pi + pb, minlength=n_rp * n_pi).reshape(n_rp, n_pi)
-        sign = 1.0 if kind == "dd" else -1.0
-        w_old = np.where(ok, sign * dpi / counts[rb, pb], 0.0)
-        W1 += np.bincount(flat, -w_old * c2, n_gal * n_rp)
-        W2 += np.bincount(flat, -w_old * s2, n_gal * n_rp)
+#         # RR estimator: each term normalized by its total pair count, divided by normalized RR
+#         norm = 1.0 / (N_g * (N_g - 1)) if kind == "dd" else -1.0 / (N_r * N_g)
+#         w_rr = np.where(ok, dpi * norm * inv_rr[rb, pb], 0.0)
+#         W1_rr += np.bincount(flat, -w_rr * c2, n_gal * n_rp)
+#         W2_rr += np.bincount(flat, -w_rr * s2, n_gal * n_rp)
 
-        # RR estimator: each term normalized by its total pair count, divided by normalized RR
-        norm = 1.0 / (N_g * (N_g - 1)) if kind == "dd" else -1.0 / (N_r * N_g)
-        w_rr = np.where(ok, dpi * norm * inv_rr[rb, pb], 0.0)
-        W1_rr += np.bincount(flat, -w_rr * c2, n_gal * n_rp)
-        W2_rr += np.bincount(flat, -w_rr * s2, n_gal * n_rp)
-
-    out = lambda a: jnp.asarray(a.reshape(n_gal, n_rp), dtype=jnp.float32)
-    return out(W1), out(W2), out(W1_rr), out(W2_rr)
+#     out = lambda a: jnp.asarray(a.reshape(n_gal, n_rp), dtype=jnp.float32)
+#     return out(W1), out(W2), out(W1_rr), out(W2_rr)
 
 
 def iter_blocks(tree, query_pos, r_max, block=50_000, exclude_self=False):
@@ -940,8 +954,106 @@ def build_W_chunked(pos, pos_rand, rp_edges, pi_edges, r_max, block=50_000):
             jnp.asarray(W2.reshape(n_gal, n_rp), dtype=jnp.float32))
 
 
+def luminosity_from_mag(redshift, r_mag, x, y, z):
+    '''
+    returns log(L/L0)
+        Where L is the luminosity in units of L_solar, defined as 10**((mag_sun - r_abs_mag) / 2.5).
+        r_abs_mag is the absolute magnitude in the LSST r band.
+        And L0 is a reference value defined as the luminosity (using the equation above) of a galaxy with r_abs_mag = -22.
+    '''
+    cd = np.sqrt(x**2 + y**2 + z**2) # comoving distance
+    d = (1 + redshift)*cd # luminosity distance
+    r_abs_mag = r_mag - 5*np.log10(d* 10**6) + 5
+
+    L_over_L0 = 10**((-22 - r_abs_mag) / 2.5)
+
+    # d = np.sqrt(x**2 + y**2 + z**2) * (1 + redshift)
+    # r_abs_mag = r_mag - 5*np.log10(d* 10**6) + 5
+    
+    # mag_sun = 4.64 # absolute magnitude with lsst r filter
+    # L_over_Lsun = 10**((mag_sun - r_abs_mag) / 2.5)
+    # L0 = 10**((mag_sun - (-22)) / 2.5)
+    # # L0 = luminosity of galaxy with absolute magnitude in r band of -22, in units of L_sun
+    # log_L_L0 = np.log10(np.asarray(L_over_Lsun/L0))
+
+    return np.log10(np.asarray(L_over_L0))
+
+def measure_wgp(data_pos, data_shape, rand_pos, num_threads=0):
+    
+    pi_max = 100.0
+    config = dict(
+        min_sep = 0.1, # 0.1/np.sqrt(bin_sep),
+        max_sep = 84.13, # 200*np.sqrt(bin_sep),
+        nbins = 20, 
+        bin_slop = 0.0, 
+        metric = 'Rperp',
+        min_rpar = -pi_max,
+        max_rpar = pi_max
+    )
+    # config = dict(
+    #     min_sep = 0.26,
+    #     max_sep = 158.5,
+    #     nbins = 12, 
+    #     bin_slop = 0.0, 
+    #     metric = 'Rperp',
+    #     min_rpar = -100.0,
+    #     max_rpar = 100.0
+    # )
+
+    ng = treecorr.NGCorrelation(**config)
+    ng.process(data_pos, data_shape, num_threads=num_threads)
+    rg = treecorr.NGCorrelation(**config)
+    rg.process(rand_pos, data_shape, num_threads=num_threads)
+
+    xi, xi_im, varxi = ng.calculateXi(rg=rg)
+    xi = - xi * 2*pi_max 
+    # REMEMBER NEGATIVE SIGN
+    sig = np.sqrt(varxi) * 2 * pi_max
+    rp = ng.rnom
+    
+    return xi, sig, rp
+
+def treecorr_model(theta, data, cosmo, num_threads):
+    '''
+    theta is the vector/list of parameters to fit
+    data is a dict with data (cut of HLWAS corresponding to a survey)
+    
+    1. Find mu using nested sigmoid (color and luminosity)
+    2. align using the mu values from step 1, project, and measure wg+
+    3. return wg+ for each dataset
+    '''
+
+    x0c, kc, low_c, high_c, x0L, kL, low_L = theta
+    # no high_L needed because y_high_L will be the output of the color sigmoid
+
+    r_mag, z_mag = data['lsst_r'][:], data['lsst_z'][:]
+    redshift = data['redshift'][:]
+    x, y, z = data['x_nfw'][:], data['y_nfw'][:], data['z_nfw'][:]
+    ra = data['ra'][:]
+    dec = data['dec'][:]
+
+    color_r_z = r_mag - z_mag
+    log_lum = luminosity_from_mag(redshift, r_mag, x, y, z)
+    sigmoid_params_colorrz = {"x0": x0c, "k": kc, "y_low": low_c, "y_high": high_c}
+    sigmoid_params_L = {"x0": x0L, "k": kL, "y_low": low_L, "y_high": 1}
+    mu_color_logL = compound_sigmoid([color_r_z, log_lum], [sigmoid_params_colorrz, sigmoid_params_L])
+
+    central_mask = data['central'] == 1
+    e1, e2 = align_and_project(data, mu_color_logL[central_mask], mu_color_logL[~central_mask])
+
+    random_ra, random_dec, random_r = occupation_and_randoms(ra, dec, redshift, cosmo)
+    
+    data_pos = treecorr.Catalog(ra = ra*np.pi/180, dec = dec*np.pi/180, r=r, ra_units='rad', dec_units='rad')
+    rand_pos = treecorr.Catalog(ra=random_ra*np.pi/180, dec=random_dec*np.pi/180, r=random_r, ra_units='rad', dec_units='rad')
+    data_shape = treecorr.Catalog(ra = ra*np.pi/180, dec = dec*np.pi/180, r=r, ra_units='rad', dec_units='rad', g1 = e1, g2 = e2)
+
+    wgp, dwgp, rp = measure_wgp(data_pos, data_shape, rand_pos, num_threads)
+
+    return wgp, dwgp, rp
+
+
 if __name__ == "__main__":
-    dataset_names = ['eBOSS_lrg_SMALL', 'eBOSS_elg_SMALL']#, 'DESy3_redmagic_lowz_SMALL', 'DESy3_redmagic_highz_SMALL', ]
+    dataset_names = ['eBOSS_lrg_SMALL', 'eBOSS_elg_SMALL', 'DESy3_redmagic_lowz_SMALL']#, 'DESy3_redmagic_highz_SMALL', ]
                 #  'DESI_ELG_lowz_SMALL', 'DESI_LRG_lowz_faint', 'DESI_LRG_highz_bright', 'DESI_LRG_highz_faint_SMALL', 
                 #  'DESI_BGS_bright_blue', 'DESI_BGS_faint_red']
 
@@ -950,53 +1062,52 @@ if __name__ == "__main__":
     
     for dataset_name in dataset_names:
 
-        niter = 5
-        diffsky_data_dir = '/home/i.reed/diffsky_hlwas_cuts/'
+        niter = 10
+        diffsky_data_dir = "/scratch/i.reed/diffsky_sdss_catalogs/sdss_new_catalogs/"
         survey_results_dir = '/home/i.reed/wgplus_frompapers/'
 
         cosmo = Cosmology.read(diffsky_data_dir + "cosmo.ecsv", format="ascii.ecsv")
 
-        initial = np.array([1.1, 4.5, 0.0, 1.0, -0.85, 10.0, 0.3])
         print(dataset_name)
         data = load_data(dataset_name)
-
-        wgp_treecorr_list, dwgp_treecorr_list, rp_treecorr_list = [0]*niter, [0]*niter, [0]*niter
-        for idx in range(niter):
-            start = time.time()
-            wgp_treecorr_list[idx], dwgp_treecorr_list[idx], rp_treecorr_list[idx] = single_model(initial, data, cosmo, None)
-            end = time.time()
-            total_time = end - start
-            print("treecorr time: {0:.3f} seconds".format(total_time))
-        wgp_treecorr = np.sum(wgp_treecorr_list, axis=0)/niter
-        dwgp_treecorr = np.sum(dwgp_treecorr_list, axis=0)/niter
-        rp_treecorr = np.sum(rp_treecorr_list, axis=0)/niter
-
-
-
-        #### NEW FNS
+        initial = np.array([1.1, 4.5, 0.0, 1.0, -0.85, 10.0, 0.3])
 
         central_mask = data['central'] == 1
         x0c, kc, low_c, high_c, x0L, kL, low_L = initial
         
-        color_r_z, log_lum = get_color_and_luminosity(data)
-        sigmoid_params_colorrz = {"x0": x0c, "k": kc, "y_low": low_c, "y_high": high_c}
-        sigmoid_params_L = {"x0": x0L, "k": kL, "y_low": low_L, "y_high": 1}
-        mu_color_logL = compound_sigmoid([color_r_z, log_lum], [sigmoid_params_colorrz, sigmoid_params_L])
-        central_alignment_strength, satellite_alignment_strength = mu_color_logL[central_mask], mu_color_logL[~central_mask]
-        central_alignment_strength = jnp.asarray(central_alignment_strength)
-        satellite_alignment_strength = jnp.asarray(satellite_alignment_strength)
-
+        r_mag, z_mag, g_mag = data['lsst_r'][:], data['lsst_z'][:], data['lsst_g']
+        redshift = data['redshift'][:]
         halo_axisA_x = data['top_host_infall_fof_halo_eigS3X'][:]
         halo_axisA_y = data['top_host_infall_fof_halo_eigS3Y'][:]
         halo_axisA_z = data['top_host_infall_fof_halo_eigS3Z'][:]
         halo_x = data['x_host'][:]
         halo_y = data['y_host'][:]
         halo_z = data['z_host'][:]
-        x, y, z = data['x'][:], data['y'][:], data['z'][:]
-        ra = data['ra_obs'][:]
-        dec = data['dec_obs'][:]
-        redshift = data['redshift'][:]
+        x, y, z = data['x_nfw'][:], data['y_nfw'][:], data['z_nfw'][:]
+        ra = data['ra'][:]
+        dec = data['dec'][:]
+
+         # fixing bug in sat positions in hlwas
+        # OFFSET between x, y, z and host halo xyz needs to be multiplied by 1+z in older mocks
+        # x = np.where(central_mask, x, x + (x - halo_x)*(1+redshift)/0.67) 
+        # y = np.where(central_mask, y, y + (y - halo_y)*(1+redshift)/0.67)
+        # z = np.where(central_mask, z, z + (z - halo_z)*(1+redshift)/0.67)
+        # ra = (np.arctan2(y,x) * 180/np.pi) + 180
+        # r2 = np.sqrt(x**2 + y**2 + z**2)
+        # dec = np.arcsin(z/r2) * 180/np.pi
+
         r = cosmo.comoving_distance(redshift).to("Mpc").value
+
+        color_r_z = r_mag - z_mag
+        # colorgr = g_mag - r_mag
+        log_lum = luminosity_from_mag(redshift, r_mag, x, y, z)
+        
+        sigmoid_params_colorrz = {"x0": x0c, "k": kc, "y_low": low_c, "y_high": high_c}
+        sigmoid_params_L = {"x0": x0L, "k": kL, "y_low": low_L, "y_high": 1}
+        mu_color_logL = compound_sigmoid([color_r_z, log_lum], [sigmoid_params_colorrz, sigmoid_params_L])
+        central_alignment_strength, satellite_alignment_strength = mu_color_logL[central_mask], mu_color_logL[~central_mask]
+        central_alignment_strength = jnp.asarray(central_alignment_strength)
+        satellite_alignment_strength = jnp.asarray(satellite_alignment_strength)
 
         random_ra, random_dec, random_r = occupation_and_randoms(ra, dec, redshift, cosmo)
 
@@ -1009,9 +1120,10 @@ if __name__ == "__main__":
         pos_rand[:,2] = random_r*np.sin(random_dec*np.pi/180)
 
         start = time.time()
-        i_idx, j_idx = build_neighbor_pairs( pos, 150.0 )
-        i_rand, j_shape = build_cross_pairs( pos_rand, pos, 150.0 )
-        i_RR, j_RR = build_neighbor_pairs( pos_rand, 150.0 )
+        # if bins are defined as below, max rp is around 84 mpc and pi max is 100 mpc so r_max ~ 131 mpc
+        i_idx, j_idx = build_neighbor_pairs( pos, 131.0 )
+        i_rand, j_shape = build_cross_pairs( pos_rand, pos, 131.0 )
+        i_RR, j_RR = build_neighbor_pairs( pos_rand, 131.0 )
         end = time.time()
         total_time = end - start
         print("pair counting time: {0:.3f} seconds".format(total_time))
@@ -1023,7 +1135,9 @@ if __name__ == "__main__":
         # rp_bin_idx, rp_bin_rand, rp_bin_RR, pi_bin_idx, pi_bin_rand, pi_bin_RR, valid_mask, valid_mask_rand, pair_counts, pair_counts_rand, pair_counts_RR = binning(pos, pos_rand, i_idx, 
         #                                             j_idx, i_rand, j_shape, rp_bins, pi_bins, i_RR, j_RR)
         
-        W1, W2, W1_v2, W2_v2 = build_W_numpy(pos, pos_rand, i_idx, j_idx, i_rand, j_shape, rp_bins, pi_bins, 150.0)
+        W1, W2 = build_W_numpy(pos, pos_rand, i_idx, j_idx, i_rand, j_shape, rp_bins, pi_bins)
+        W1_v2, W2_v2 = build_W_window(pos, pos_rand, i_idx, j_idx, i_rand, j_shape, rp_bins, pi_bins)
+        
         # W1, W2 = build_W_chunked(pos, pos_rand, rp_bins, pi_bins, 150.0)
         # np.testing.assert_allclose(W1, W1_v2, rtol=1e-5, atol=1e-8)
         # np.testing.assert_allclose(W2, W2_v2, rtol=1e-5, atol=1e-8)
@@ -1033,6 +1147,9 @@ if __name__ == "__main__":
 
         wgplus_list = jnp.zeros((niter, 20)) # [0]*niter
         wgplus_list_v2 = jnp.zeros((niter, 20)) # [0]*niter
+
+        wgp_treecorr_list, dwgp_treecorr_list, rp_treecorr_list = [0]*niter, [0]*niter, [0]*niter
+
         key = jax.random.PRNGKey(123)
         for idx in range(niter):
             ## SNEH
@@ -1085,6 +1202,17 @@ if __name__ == "__main__":
             total_time = end - start
             print("align and project time: {0:.3f} seconds".format(total_time))
 
+
+            # TREECORR
+            start = time.time()
+            data_pos = treecorr.Catalog(ra = ra*np.pi/180, dec = dec*np.pi/180, r=r, ra_units='rad', dec_units='rad')
+            rand_pos = treecorr.Catalog(ra=random_ra*np.pi/180, dec=random_dec*np.pi/180, r=random_r, ra_units='rad', dec_units='rad')
+            data_shape = treecorr.Catalog(ra = ra*np.pi/180, dec = dec*np.pi/180, r=r, ra_units='rad', dec_units='rad', g1 = e1, g2 = e2)
+            wgp_treecorr_list[idx], dwgp_treecorr_list[idx], rp_treecorr_list[idx] = measure_wgp(data_pos, data_shape, rand_pos)
+            end = time.time()
+            total_time = end - start
+            print("treecorr time: {0:.3f} seconds".format(total_time))
+
             # start = time.time()
             # wgplus, _ = compute_wgplus_diff(pos, pos_rand, i_idx, 
             #                                         j_idx, i_rand, j_shape, rp_bins, pi_bins, e1, e2, i_RR, j_RR,
@@ -1095,6 +1223,8 @@ if __name__ == "__main__":
             # end = time.time()
             # total_time = end - start
             # print("correlation function time: {0:.3f} seconds".format(total_time))
+
+            # NEW
 
             start = time.time()
             wgplus = e1 @ W1 + e2 @ W2
@@ -1108,10 +1238,14 @@ if __name__ == "__main__":
             print("correlation function time: {0:.3f} seconds".format(total_time))
 
 
+        wgp_treecorr = np.sum(wgp_treecorr_list, axis=0)/niter
+        dwgp_treecorr = np.sum(dwgp_treecorr_list, axis=0)/niter
+        rp_treecorr = np.sum(rp_treecorr_list, axis=0)/niter
+
         wgplus = np.sum(wgplus_list, axis=0)/niter
-        err_v1 = np.std(wgplus_list, axis=0)/np.sqrt(niter)
+        err_v1 = np.std(wgplus_list, axis=0)#/np.sqrt(niter)
         wgplus_v2 = np.sum(wgplus_list_v2, axis=0)/niter
-        err_v2 = np.std(wgplus_list_v2, axis=0)/np.sqrt(niter)
+        err_v2 = np.std(wgplus_list_v2, axis=0)#/np.sqrt(niter)
 
         rp_edges = np.logspace(-1, 2, 21)
         rp_bin_centers = np.sqrt(rp_edges[:-1] * rp_edges[1:])
@@ -1124,7 +1258,7 @@ if __name__ == "__main__":
         # for n in range(niter):
         #     plt.plot(rp_bin_centers, wgplus_list[n]*rp_bin_centers, color='C1', alpha=0.15)
         #     plt.plot(rp_bin_centers, wgplus_list_v2[n]*rp_bin_centers, color='C2', alpha=0.15)
-        ax[j].errorbar(rp_bin_centers, wgplus_v2*rp_bin_centers, err_v2*rp_bin_centers, label='diff wgplus /RR', color='C2')
+        ax[j].errorbar(rp_bin_centers, wgplus_v2*rp_bin_centers, err_v2*rp_bin_centers, label='diff wgplus window', color='C2')
         # plt.plot(rp_bin_centers, -wgplus*rp_bin_centers, linestyle='--', label='- new (pi bins, riemann sum integral)', color='C1')
         # plt.plot(rp_bin_centers, -wgplus_v2*rp_bin_centers, linestyle='--', label='- new (weighted avg over pi), / RR', color='C2')
         ax[j].set_xscale('log')
@@ -1132,10 +1266,10 @@ if __name__ == "__main__":
         ax[j].legend()
 
         j = j+1
-    filepath = Path('test_comparison_des' + '.png')
+    filepath = Path('test_comparison_des_sdss' + '.png')
     i=0
     while filepath.is_file():
-        filepath = Path('test_comparison_des' + str(i) + '.png')
+        filepath = Path('test_comparison_des_sdss' + str(i) + '.png')
         i = i + 1
     plt.savefig(filepath)
 

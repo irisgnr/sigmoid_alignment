@@ -92,13 +92,12 @@ W_DIR = "/global/homes/i/irisgnr/hmc_files/W_hlwas/"
 ## TARGET ARRAYS MUST ALL HAVE THE SAME LENGTH OR JAX VMAP LATER WILL NOT WORK
 names_des = ['eBOSS_lrg_SMALL', 'eBOSS_elg_SMALL', 'DESy3_redmagic_lowz_SMALL', 'DESy3_redmagic_highz_SMALL',]       
 names_desi = ['DESI_ELG_lowz_SMALL', 'DESI_LRG_highz_bright', 'DESI_LRG_highz_faint_SMALL', 'DESI_BGS_bright_blue', 'DESI_BGS_faint_red']
-names_unions = ['UNIONS_DESI_BGS_blue_lowM', 'UNIONS_DESI_BGS_blue_highM_SMALL']
+names_unions = [] #['UNIONS_DESI_BGS_blue_lowM', 'UNIONS_DESI_BGS_blue_highM_SMALL']
 dataset_names = names_des + names_desi + names_unions
 
 # PI_MAX = np.array([100, 100, 100, 100, 60, 60, 60, 60, 60])/h    # DES and UNIONS papers use 100 Mpc/h and DESI uses 60 Mpc/h
 PI_MAX = np.array(([100]*len(names_des) + [60]*len(names_desi) + [100]*len(names_unions)))/h
 
-# 'DESI_LRG_lowz_faint'
 
 dataset_idxs = list(range(0, len(dataset_names)))
 
@@ -1242,16 +1241,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # main()
 
 
     ### TESTING STUFF ###
 
-    # catalogs = [0]*len(dataset_names)
-    # i=0
-    # for dataset_name in dataset_names:
-    #     catalogs[i] = OPT_CATALOG[dataset_name]
-    #     i=i+1
+    catalogs = [0]*len(dataset_names)
+    i=0
+    for dataset_name in dataset_names:
+        catalogs[i] = OPT_CATALOG[dataset_name]
+        i=i+1
 
     # for name in dataset_names:
     #     c = OPT_CATALOG[name]
@@ -1259,55 +1258,47 @@ if __name__ == "__main__":
     #     ang = np.degrees(np.arccos(ug @ ur / np.linalg.norm(ug) / np.linalg.norm(ur)))
     #     print(f"{name:28s} angle between galaxy and random mean directions: {ang:.1f} deg")
         
-    # guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
-    # svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
-    # res = svi.run(jran.PRNGKey(1), 500, catalogs, WGP_TARGET_JAX, WGP_COV_JAX, stable_update=True)
-    # map_params = guide.median(res.params)
-    # print("final loss:", res.losses[-1])
-    # print("SVI fit:")
-    # print(map_params)
+    guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
+    svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
+    res = svi.run(jran.PRNGKey(1), 500, catalogs, WGP_TARGET_JAX, WGP_COV_JAX, stable_update=True)
+    map_params = guide.median(res.params)
+    print("final loss:", res.losses[-1])
+    print("SVI fit:")
+    print(map_params)
 
-    # # # try adding model covariance
-    # seed = 12345
-    # model_std = model_noise(map_params, catalogs)
-    # WGP_COV_TOT = jnp.asarray(WGPLUS_COV + np.diag(model_std ** 2) + 1e-10 * np.eye(N_BINS))
+    # # try adding model covariance
+    seed = 12345
+    model_std = model_noise(map_params, catalogs)
+    WGP_COV_TOT = jnp.asarray(WGPLUS_COV + np.diag(model_std ** 2) + 1e-10 * np.eye(N_BINS))
 
-    # guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
-    # svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
-    # res = svi.run(jran.PRNGKey(1), 800, catalogs, WGP_TARGET_JAX, WGP_COV_TOT, stable_update=True)
-    # map_params = guide.median(res.params)
-    # print("final loss:", res.losses[-1])
-    # print("SVI fit:")
-    # print(map_params)
+    guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
+    svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
+    res = svi.run(jran.PRNGKey(1), 800, catalogs, WGP_TARGET_JAX, WGP_COV_TOT, stable_update=True)
+    map_params = guide.median(res.params)
+    print("final loss:", res.losses[-1])
+    print("SVI fit:")
+    print(map_params)
 
-    # guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
-    # svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
-    # res = svi.run(jran.PRNGKey(1), 800, catalogs, WGP_TARGET_JAX, WGP_COV_TOT, stable_update=True)
-    # map_params = guide.median(res.params)
-    # print("final loss:", res.losses[-1])
-    # print("SVI fit:")
-    # print(map_params)
-
-    # sigma_tot = np.sqrt(np.diag(np.asarray(WGP_COV_TOT)))
+    sigma_tot = np.sqrt(np.diag(np.asarray(WGP_COV_TOT)))
     
-    # def chi2_at(p, seed=12345):
-    #     pred = np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
-    #         cat, p["x0c"], p["kc"], p["low_c"], p["high_c"], p["x0L"], p["kL"], p["low_L"],
-    #         p["x0z"], p["kz"], p["low_z"], seed)) for cat in catalogs])
-    #     return pred, ((pred - WGPLUS_TARGET) / sigma_tot) ** 2
+    def chi2_at(p, seed=12345):
+        pred = np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
+            cat, p["x0c"], p["kc"], p["low_c"], p["high_c"], p["x0L"], p["kL"], p["low_L"],
+            p["x0z"], p["kz"], p["low_z"], seed)) for cat in catalogs])
+        return pred, ((pred - WGPLUS_TARGET) / sigma_tot) ** 2
 
-    # manual = dict(x0c=1.0, kc=5.87, low_c=0.349, high_c=0.99, x0L=-0.407, kL=6.66, low_L=0.31,
-    #             #   x0z=0.0, kz=0.0, low_z=0.0)
-    #             x0z=0.85, kz=-8.06, low_z=0.416)           # hand-tuned values ("high")
-    # fitted = dict(x0c=map_params['x0c'], kc=np.exp(map_params['log_kc']), low_c=map_params['low_c'], 
-    #               high_c=(map_params["low_c"] + (0.99 - map_params["low_c"]) * map_params["frac_c"]), 
-    #               x0L=map_params['x0L'], kL=np.exp(map_params['log_kL']), low_L=map_params['low_L'], 
-    #             #   x0z=0.0, kz=0.0, low_z=0.0) 
-    #               x0z=map_params['x0z'], kz=map_params['kz'], low_z=map_params['low_z'])              # SVI result
+    manual = dict(x0c=1.0, kc=5.87, low_c=0.349, high_c=0.99, x0L=-0.407, kL=6.66, low_L=0.31,
+                #   x0z=0.0, kz=0.0, low_z=0.0)
+                x0z=0.85, kz=-8.06, low_z=0.416)           # hand-tuned values ("high")
+    fitted = dict(x0c=map_params['x0c'], kc=np.exp(map_params['log_kc']), low_c=map_params['low_c'], 
+                  high_c=(map_params["low_c"] + (0.99 - map_params["low_c"]) * map_params["frac_c"]), 
+                  x0L=map_params['x0L'], kL=np.exp(map_params['log_kL']), low_L=map_params['low_L'], 
+                #   x0z=0.0, kz=0.0, low_z=0.0) 
+                  x0z=map_params['x0z'], kz=map_params['kz'], low_z=map_params['low_z'])              # SVI result
 
-    # seeds = [12345]#, 22345, 32345, 42345]
-    # preds = np.stack([chi2_at(manual, s)[0] for s in seeds])
-    # preds_fit = np.stack([chi2_at(fitted, s)[0] for s in seeds])
+    seeds = [12345]#, 22345, 32345, 42345]
+    preds = np.stack([chi2_at(manual, s)[0] for s in seeds])
+    preds_fit = np.stack([chi2_at(fitted, s)[0] for s in seeds])
 
     # fig, axes = plt.subplots(1, len(dataset_names), figsize=(4 * len(dataset_names), 3.5))
     # for d, ax in enumerate(axes):
@@ -1321,15 +1312,15 @@ if __name__ == "__main__":
     # # axes[0].legend(fontsize=7); 
     # plt.tight_layout(); plt.savefig("check_n20.png", dpi=120)
 
-    # for label, p in [("manual", manual), ("fitted", fitted)]:
-    #     pred, r2 = chi2_at(p)
-    #     np.save(label+'_pred_wgp.npy', pred)
-    #     np.save(label+'_pred_sigma_tot.npy', sigma_tot)
-    #     np.save('pred_rp.npy', RP_TARGET)
-    #     per_ds = [r2[d * length:(d + 1) * length].sum() for d in range(len(dataset_names))]
-    #     other_seeds = [np.sum(chi2_at(p, s)[1]) for s in (1000, 2000, 3000)]
-    #     print(f"{label}: chi2 = {r2.sum():.1f}   per dataset: {np.round(per_ds, 1)}   "
-    #         f"other seeds: {np.round(other_seeds, 1)}")
+    for label, p in [("manual", manual), ("fitted", fitted)]:
+        pred, r2 = chi2_at(p)
+        np.save(label+'_pred_wgp.npy', pred)
+        np.save(label+'_pred_sigma_tot.npy', sigma_tot)
+        np.save('pred_rp.npy', RP_TARGET)
+        per_ds = [r2[d * length:(d + 1) * length].sum() for d in range(len(dataset_names))]
+        other_seeds = [np.sum(chi2_at(p, s)[1]) for s in (1000, 2000, 3000)]
+        print(f"{label}: chi2 = {r2.sum():.1f}   per dataset: {np.round(per_ds, 1)}   "
+            f"other seeds: {np.round(other_seeds, 1)}")
         
 
 
