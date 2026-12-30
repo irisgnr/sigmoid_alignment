@@ -85,7 +85,7 @@ def project_alignments_with_NCP(axes, lines_of_sight):
 
     Returns
     -------
-    projecyions_2d : ndarray
+    projections_2d : ndarray
         Numpy array of shape (npts, 2) storing a collection of 2d projected axes.
         These are the x,y coordinates in the frame of the plane perpendicular to the line of sight
     
@@ -203,3 +203,18 @@ def project_shape_to_sky(x, y, z, A, B, C, a, b, c):
     return e1, e2
     
 
+def project_shape_fast(A, B, west, ncp, a, b, c):
+    # A, B, C are orthonormal so A A^T + B B^T + C C^T = I.
+    # S_3d = c^2 I + (a^2 - c^2) A A^T + (b^2 - c^2) B B^T
+
+    Ax, Ay = jnp.sum(A * west, -1), jnp.sum(A * ncp, -1)
+    Bx, By = jnp.sum(B * west, -1), jnp.sum(B * ncp, -1)
+
+    Wxx = c**2 + (a**2 - c**2) * Ax**2 + (b**2 - c**2) * Bx**2
+    Wyy = c**2 + (a**2 - c**2) * Ay**2 + (b**2 - c**2) * By**2
+    Wxy = (a**2 - c**2) * Ax * Ay + (b**2 - c**2) * Bx * By
+
+    T = Wxx + Wyy
+    det = Wxx * Wyy - Wxy**2
+    sd = 2.0 * jnp.sqrt(jnp.maximum(det, 1e-12))
+    return (Wxx - Wyy) / (T + sd), 2.0 * Wxy / (T + sd)

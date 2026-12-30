@@ -28,7 +28,7 @@ import time
 # from diff_correlations_sneh import compute_wgplus_sneh, compute_wgplus_with_randoms
 
 from intrinsic_alignment_jax_JX import align_to_halo, align_radially
-from projection_jax import project_shape_to_sky
+from projection_jax import project_shape_to_sky, project_shape_fast, project_NCP
 
 def align_and_project(key, data, central_alignment_strength, satellite_alignment_strength):
     central_mask = data['central'] == 1
@@ -71,7 +71,7 @@ def align_and_project(key, data, central_alignment_strength, satellite_alignment
     return e1, e2
 
 
-def align_and_project_jax(key, data, mu):
+def align_and_project_jax(key, data, mu, west, ncp):
     central_mask = data['central'] == 1
         
     halo_axisA_x = data['top_host_infall_fof_halo_eigS3X'][:]
@@ -91,17 +91,30 @@ def align_and_project_jax(key, data, mu):
 
     k_cen, k_sat = jran.split(key)
 
+    start = time.time()
     cen_axes = align_to_halo(k_cen, halo_axisA_x[ci], halo_axisA_y[ci],
                             halo_axisA_z[ci], mu[ci], prim_gal_axis="A")
     sat_axes = align_radially(k_sat, halo_x[si], halo_y[si], halo_z[si],
                             x[si], y[si], z[si], mu[si], Lbox, prim_gal_axis="A")
+    sat_axes.block_until_ready()
+    cen_axes.block_until_ready()
+    print("align time: {0:.3f} seconds".format(time.time() - start))
 
     n = x.shape[0]
     def assemble(c, s):
         return jnp.zeros((n, 3)).at[ci].set(c).at[si].set(s)
     major, inter, minor = (assemble(cen_axes[m], sat_axes[m]) for m in range(3))
 
-    e1, e2 = project_shape_to_sky(x, y, z, major, inter, minor, a, b, c)
+    start = time.time()
+    e1_old, e2_old = project_shape_to_sky(x, y, z, major, inter, minor, a, b, c)
+    e1_old.block_until_ready()
+    print("project time: {0:.3f} seconds".format(time.time() - start))
+
+    start = time.time()
+    e1, e2 = project_shape_fast(major, inter, west, ncp, a, b, c)
+    e1.block_until_ready()
+    print("fast project time: {0:.3f} seconds".format(time.time() - start))
+    print(np.max(np.abs(e1_old - e1)), np.max(np.abs(e2_old - e2)))
 
     return e1, e2
 
@@ -153,22 +166,22 @@ def normalized_vectors(vectors):
     elementwise_norm = jnp.sqrt(jnp.sum(vectors ** 2, axis=1))
     return vectors / elementwise_norm.reshape((npts, -1))
 
-@jjit
-def project_NCP(LOS):
-    # Nick's project_NCP function
-    ncp = jnp.array([0,0,1])
-    ncp = jnp.tile( ncp, len(LOS) ).reshape( len(LOS), 3 )
-    mags = jnp.linalg.norm( LOS, axis=1 )
-    ncp = ncp * mags[:, jnp.newaxis]
+# @jjit
+# def project_NCP(LOS):
+#     # Nick's project_NCP function
+#     ncp = jnp.array([0,0,1])
+#     ncp = jnp.tile( ncp, len(LOS) ).reshape( len(LOS), 3 )
+#     mags = jnp.linalg.norm( LOS, axis=1 )
+#     ncp = ncp * mags[:, jnp.newaxis]
 
-    n = normalized_vectors(LOS)
-    d = jnp.sum(ncp * n, axis=1)
-    projected_ncp = ncp - d[:, jnp.newaxis] * n  #project_onto_plane( ncp, LOS )
+#     n = normalized_vectors(LOS)
+#     d = jnp.sum(ncp * n, axis=1)
+#     projected_ncp = ncp - d[:, jnp.newaxis] * n  #project_onto_plane( ncp, LOS )
     
-    # the project ncp is the new vertical axis, get the new horizontal axis
-    west = jnp.cross(LOS, projected_ncp)
+#     # the project ncp is the new vertical axis, get the new horizontal axis
+#     west = jnp.cross(LOS, projected_ncp)
     
-    return normalized_vectors(projected_ncp), normalized_vectors(west)
+#     return normalized_vectors(projected_ncp), normalized_vectors(west)
 
 
 @jjit
@@ -1196,7 +1209,9 @@ if __name__ == "__main__":
             key, subkey = jran.split(key)
             start = time.time()
             # e1, e2 = align_and_project(subkey, data, central_alignment_strength, satellite_alignment_strength)
-            e1, e2 = align_and_project_jax(subkey, data, jnp.asarray(mu_color_logL))
+            los = jnp.array([x, y, z]).T
+            ncp, west = project_NCP(los)
+            e1, e2 = align_and_project_jax(subkey, data, jnp.asarray(mu_color_logL), west, ncp)
 
             end = time.time()
             total_time = end - start

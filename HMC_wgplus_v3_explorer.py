@@ -28,15 +28,15 @@ from randoms_coords_fns import get_randoms
 from sigmoid_alignment_strength_jax import compound_sigmoid
 import h5py
 from intrinsic_alignment_jax_JX import align_to_halo, align_radially
-from projection_jax import shapes_proj_2d_diff, project_shape_to_sky
+from projection_jax import project_shape_to_sky, project_NCP, project_shape_fast
 
-from numpyro.infer.util import initialize_model
+# from numpyro.infer.util import initialize_model
 from numpyro.infer import SVI, Trace_ELBO, init_to_value
 from numpyro.infer.autoguide import AutoDelta
 from numpyro.infer import init_to_uniform
-from numpyro.infer.util import potential_energy
-from numpyro.infer.autoguide import AutoLaplaceApproximation
-from numpyro.infer.autoguide import AutoMultivariateNormal
+# from numpyro.infer.util import potential_energy
+# from numpyro.infer.autoguide import AutoLaplaceApproximation
+# from numpyro.infer.autoguide import AutoMultivariateNormal
 
 absl.logging.set_verbosity(absl.logging.ERROR)
 
@@ -48,7 +48,8 @@ print(f"devices: {jax.devices()}")
 # Configuration
 MOCK = 'sdss' #'hlwas'
 h = 0.6766
-USE_REDSHIFT = False # use redshift sigmoid
+USE_REDSHIFT = False # turn on or off redshift sigmoid
+USE_LUMINOSITY = False
 # ^ MAKE A BETTER WAY OF DOING THIS
 RZ = True # if RZ = true, use r-z color, & if RZ = False use g-r color
 FIX_K = False  # True = fix the k slope values to a constant value (8.0) instead of fitting them
@@ -71,14 +72,14 @@ MAX_MU = 0.95
 BOX_SIZE = 250.0 # this is not actually used
 
 # Increase samples per step for variance reduction
-N_SAMPLES_PER_STEP = 20
+N_SAMPLES_PER_STEP = 15
 
 # Seed for inference catalog
 SEED_OPT = 999
 
 # MCMC settings
-N_WARMUP = 10
-N_SAMPLES = 10
+N_WARMUP = 100
+N_SAMPLES = 100
 N_CHAINS = 2
 # numpyro.set_host_device_count(N_CHAINS)
 
@@ -92,7 +93,7 @@ if MOCK == 'hlwas':
     HMC_RESULTS_DIR = "/home/i.reed/HMC/results_hlwas/"
     W_DIR = "/home/i.reed/HMC/W_hlwas/"
 elif MOCK == 'sdss':
-    DIFFSKY_DATA_DIR = "/scratch/i.reed/diffsky_sdss_catalogs/sdss_new_catalogs/"
+    DIFFSKY_DATA_DIR = "/scratch/i.reed/diffsky_sdss_catalogs/sdss_catalogs_100k/"
     HMC_RESULTS_DIR = "/home/i.reed/HMC/results_sdss/"
     W_DIR = "/home/i.reed/HMC/W_sdss/"
 
@@ -110,8 +111,8 @@ dataset_idxs = list(range(0, n_datasets))
 
 ### MULTIPLE DATASETS
 
-length = 10 # max length for DESI is 12, and des start + length must be <= 17
-start = 5 # DES start
+length = 11 # max length for DESI is 12, and des start + length must be <= 17 for redmagic high z
+start = 3 # DES start
 WGPLUS_TARGET = np.array([])
 RP_TARGET = np.array([])
 covs = []
@@ -473,10 +474,7 @@ def compute_omega_unweighted(
     return omega
 '''
 
-## replace with loading in my saved catalog + adding alignment according to params?
-## returns pos, ref_dirs (I think this is halo axis for centrals, vector from halo center to galaxy for sats), 
-#  is_central, and no. of gals, cens, and sats
-# DONT NEED REF_DIRS because this is done in alignment functions
+
 def setup_catalog(data, cat_idx):
     """Find positions, etc. for one target dataset."""
 
@@ -526,7 +524,7 @@ def setup_catalog(data, cat_idx):
     axes /= np.linalg.norm(axes, axis=1, keepdims=True)
     halo_axisA_x, halo_axisA_y, halo_axisA_z = axes[:, 0], axes[:, 1], axes[:, 2]
 
-    a = data['r50_disk'][:]
+    a = data['r50_disk_3d'][:]
     b = data['b_over_a_disk'][:] * a
     c = data['c_over_a_disk'][:] * a
 
@@ -557,7 +555,8 @@ def setup_catalog(data, cat_idx):
         W_file = np.load(W_path)
         # assert np.array_equal(W_file["gal_id"], gal_id), "galaxy order differs from when W was built"
         assert (W_file["ngal"]==n_gal and W_file['nrand']==len(random_r)), "number of galaxies and randoms does not match"
-        assert np.allclose(W_file["rp_edges"], rp_bins[cat_idx]) and np.allclose(W_file["pi_edges"], PI_BINS_TUPLE[cat_idx]), "rp or pi bins do not match saved file"
+        assert ((np.shape(W_file["rp_edges"]) == np.shape(rp_bins[cat_idx])) and (np.shape(W_file["pi_edges"])==np.shape(PI_BINS_TUPLE[cat_idx]))), "rp or pi bins do not match saved file"
+        assert (np.allclose(W_file["rp_edges"], rp_bins[cat_idx]) and np.allclose(W_file["pi_edges"], PI_BINS_TUPLE[cat_idx])), "rp or pi bins do not match saved file"
         W1, W2 = jnp.asarray(W_file["W1"]), jnp.asarray(W_file["W2"])
         print("loaded W1, W2 from file")
     except AssertionError as e:
@@ -581,6 +580,11 @@ def setup_catalog(data, cat_idx):
 
     # sep = separation_angle(pos[i_idx_opt], pos[j_idx_opt])
     # sep_rand = separation_angle(pos_rand[i_rand_opt], pos[j_shape_opt])
+
+    # precomputing everything possible to make projection faster
+    los = jnp.array([x, y, z]).T
+    ncp, west = project_NCP(los)
+
 
     return {
         "pos": jnp.array(pos),
@@ -606,6 +610,8 @@ def setup_catalog(data, cat_idx):
         # "n_sat": int(np.sum(~is_central)),
         'W1': jnp.asarray(W1),
         'W2': jnp.asarray(W2),
+        'ncp' : jnp.asarray(ncp),
+        'west' : jnp.asarray(west),
 
         # "i_idx": np.array(i_idx_opt),
         # "j_idx": np.array(j_idx_opt),
@@ -838,12 +844,18 @@ def compute_wgplus_at_params_multi_key(catalog, x0c, kc, low_c, high_c, x0L, kL,
             else:
                 x_list = [catalog['colorgr'], catalog['luminosity'], catalog['redshift']]
             params_list = [sigmoid_params_color, sigmoid_params_L, sigmoid_params_z]
-        else:
+        elif USE_LUMINOSITY:
             if RZ == True:
                 x_list = [catalog['colorrz'], catalog['luminosity']]
             else:
                 x_list = [catalog['colorgr'], catalog['luminosity']]
             params_list = [sigmoid_params_color, sigmoid_params_L]
+        else:
+            if RZ == True:
+                x_list = [catalog['colorrz']]
+            else:
+                x_list = [catalog['colorgr']]
+            params_list = [sigmoid_params_color]
         mu = compound_sigmoid(x_list, params_list)
         return mu
 
@@ -884,7 +896,9 @@ def compute_wgplus_at_params_multi_key(catalog, x0c, kc, low_c, high_c, x0L, kL,
             return jnp.zeros((n, 3)).at[ci].set(c).at[si].set(s)
         major, inter, minor = (assemble(cen_axes[m], sat_axes[m]) for m in range(3))
 
-        e1, e2 = project_shape_to_sky(x, y, z, major, inter, minor, a, b, c)
+        # e1_old, e2_old = project_shape_to_sky(x, y, z, major, inter, minor, a, b, c)
+        e1, e2 = project_shape_fast(major, inter, catalog['west'], catalog['ncp'], a, b, c)
+        # print(np.max(np.abs(e1_old - e1)), np.max(np.abs(e2_old - e2)))
 
         wgplus = e1 @ catalog['W1'] + e2 @ catalog['W2']
         
@@ -896,39 +910,52 @@ def compute_wgplus_at_params_multi_key(catalog, x0c, kc, low_c, high_c, x0L, kL,
     return jnp.mean(wgplus_list, axis=0)
 
 
-def model_noise(p, catalogs, n_real=5):
-    if "frac_c" in p:
-        p["high_c"] = p["low_c"] + (0.99 - p["low_c"]) * p["frac_c"]
-    if USE_REDSHIFT and FIX_K == False:
-        preds = np.stack([
-            np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
-                cat, p["x0c"], jnp.exp(p["log_kc"]), p["low_c"], p["high_c"],
-                p["x0L"], jnp.exp(p["log_kL"]), p["low_L"],
-                p["x0z"], p["kz"], p["low_z"], 1000 + 10 * s))
-                for cat in catalogs])
-            for s in range(n_real)])
-    elif USE_REDSHIFT:
-            preds = np.stack([
-                np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
-                    cat, p["x0c"], 8.0, p["low_c"], p["high_c"],
-                    p["x0L"], 8.0, p["low_L"],
-                    p["x0z"], 8.0, p["low_z"], 1000 + 10 * s))
-                    for cat in catalogs])
-                for s in range(n_real)])
-    elif FIX_K == False:
-        preds = np.stack([
-            np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
-                cat, p["x0c"], jnp.exp(p["log_kc"]), p["low_c"], p["high_c"],
-                p["x0L"], jnp.exp(p["log_kL"]), p["low_L"], 0.0, 0.0, 0.0, 1000 + 10 * s))
-                for cat in catalogs])
-            for s in range(n_real)])
+def model_noise(params, catalogs, n_real=5):
+    if "frac_c" in params:
+        params["high_c"] = params["low_c"] + (0.99 - params["low_c"]) * params["frac_c"]
+
+    # params is dict of parameters that includes x0c, log_kc, low_c, high_c, etc. for all sigmoids that are used
+    # color and luminosity have log_k, redshift just k
+    # but some parameters are not present if all are not used
+
+    p = {}
+    p['x0c'] = params['x0c']
+    p['kc'] = np.exp(params['log_kc'])
+    p['low_c'] = params['low_c']
+    p['high_c'] = params['high_c']
+
+    if USE_LUMINOSITY:
+        p['x0L'] = params['x0L']
+        p['low_L'] = params['low_L']
+        if FIX_K:
+            p['kL'] = 8.0
+        else:
+            p['kL'] = jnp.exp(params['log_kL'])
     else:
-        preds = np.stack([
-            np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
-                cat, p["x0c"], 8.0, p["low_c"], p["high_c"],
-                p["x0L"], 8.0, p["low_L"], 0.0, 0.0, 0.0, 1000 + 10 * s))
-                for cat in catalogs])
-            for s in range(n_real)])  
+        p['x0L'] = 0.0
+        p['low_L'] = 0.0
+        p['kL'] = 0.0
+    
+    if USE_REDSHIFT:
+        p['x0z'] = params['x0z']
+        p['low_z'] = params['low_z']
+        if FIX_K:
+            p['kz'] = 8.0
+        else:
+            p['kz'] = params['kz']
+    else:
+        p['x0z'] = 0.0
+        p['low_z'] = 0.0
+        p['kz'] = 0.0   
+
+    preds = np.stack([
+        np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
+            cat, p["x0c"], p["kc"], p["low_c"], p["high_c"],
+            p["x0L"], p["kL"], p["low_L"],
+            p["x0z"], p["kz"], p["low_z"], 1000 + 10 * s))
+            for cat in catalogs])
+        for s in range(n_real)])
+
     return preds.std(axis=0)
 
 def model_test(catalogs, wgplus_obs, wgplus_cov):
@@ -936,34 +963,39 @@ def model_test(catalogs, wgplus_obs, wgplus_cov):
     wgplus_std = jnp.sqrt(jnp.diag(wgplus_cov))
 
     # force low_c < high_c
+    x0c = numpyro.sample("x0c", dist.Uniform(MIN_X0C, MAX_X0C))
     low_c = numpyro.sample("low_c", dist.Uniform(-0.99, 0.99))
     frac_c = numpyro.sample("frac_c", dist.Uniform(0.0, 1.0))
     high_c = numpyro.deterministic("high_c", low_c + (0.99 - low_c) * frac_c)
     # numpyro.factor("uniform_triangle", jnp.log(0.99 - low_c))   # makes p(low_c, high_c) uniform on low_c < high_c
     # low_c = numpyro.sample("low_c", dist.Uniform(0.01, 0.99))
     # high_c = numpyro.sample("high_c", dist.Uniform(0.01, 0.99))
-
-    x0c = numpyro.sample("x0c", dist.Uniform(MIN_X0C, MAX_X0C))
-    x0L = numpyro.sample("x0L", dist.Uniform(MIN_X0L, MAX_X0L))
-    low_L = numpyro.sample("low_L", dist.Uniform(-0.99, 0.99))
-
     if FIX_K == False:
         # kc = numpyro.sample("kc", dist.Uniform(MIN_KC, MAX_KC))
         log_kc = numpyro.sample("log_kc", dist.Uniform(jnp.log(MIN_KC), jnp.log(MAX_KC)))
         kc = numpyro.deterministic("kc", jnp.exp(log_kc))
-        # kL = numpyro.sample("kL", dist.Uniform(MIN_KL, MAX_KL))
-        log_kL = numpyro.sample("log_kL", dist.Uniform(jnp.log(MIN_KL), jnp.log(MAX_KL)))
-        kL = numpyro.deterministic("kL", jnp.exp(log_kL))
     else:
-        kc, kL = 8.0, 8.0
+        kc = 8.0
+
+    if USE_LUMINOSITY:
+        x0L = numpyro.sample("x0L", dist.Uniform(MIN_X0L, MAX_X0L))
+        low_L = numpyro.sample("low_L", dist.Uniform(-0.99, 0.99))
+        if FIX_K == False:
+            # kL = numpyro.sample("kL", dist.Uniform(MIN_KL, MAX_KL))
+            log_kL = numpyro.sample("log_kL", dist.Uniform(jnp.log(MIN_KL), jnp.log(MAX_KL)))
+            kL = numpyro.deterministic("kL", jnp.exp(log_kL))
+        else:
+            kL = 8.0
+    else:
+        x0L, kL, low_L = 0.0, 0.0, 0.0
 
     if USE_REDSHIFT:
         x0z = numpyro.sample("x0z", dist.Uniform(MIN_X0Z, MAX_X0Z))
+        low_z = numpyro.sample("low_z", dist.Uniform(-0.99, 0.99))
         if FIX_K == False:
             kz = numpyro.sample("kz", dist.Uniform(MIN_KZ, MAX_KZ))
         else:
             kz = 8.0
-        low_z = numpyro.sample("low_z", dist.Uniform(-0.99, 0.99))
     else:
         x0z, kz, low_z = 0.0, 0.0, 0.0
 
@@ -997,26 +1029,31 @@ def run_mcmc(
             wgplus_std = jnp.sqrt(jnp.diag(wgplus_cov))
 
             # force low_c < high_c
+            x0c = numpyro.sample("x0c", dist.Uniform(MIN_X0C, MAX_X0C))
             low_c = numpyro.sample("low_c", dist.Uniform(-0.99, 0.99))
             frac_c = numpyro.sample("frac_c", dist.Uniform(0.0, 1.0))
             high_c = numpyro.deterministic("high_c", low_c + (0.99 - low_c) * frac_c)
             numpyro.factor("uniform_triangle", jnp.log(0.99 - low_c))   # makes p(low_c, high_c) uniform on low_c < high_c
             # low_c = numpyro.sample("low_c", dist.Uniform(0.01, 0.99))
             # high_c = numpyro.sample("high_c", dist.Uniform(0.01, 0.99))
-
-            x0c = numpyro.sample("x0c", dist.Uniform(MIN_X0C, MAX_X0C))
-            x0L = numpyro.sample("x0L", dist.Uniform(MIN_X0L, MAX_X0L))
-            low_L = numpyro.sample("low_L", dist.Uniform(-0.99, 0.99))
-
             if FIX_K == False:
                 # kc = numpyro.sample("kc", dist.Uniform(MIN_KC, MAX_KC))
                 log_kc = numpyro.sample("log_kc", dist.Uniform(jnp.log(MIN_KC), jnp.log(MAX_KC)))
                 kc = numpyro.deterministic("kc", jnp.exp(log_kc))
-                # kL = numpyro.sample("kL", dist.Uniform(MIN_KL, MAX_KL))
-                log_kL = numpyro.sample("log_kL", dist.Uniform(jnp.log(MIN_KL), jnp.log(MAX_KL)))
-                kL = numpyro.deterministic("kL", jnp.exp(log_kL))
             else:
-                kc, kL = 8.0, 8.0
+                kc = 8.0
+
+            if USE_LUMINOSITY:
+                x0L = numpyro.sample("x0L", dist.Uniform(MIN_X0L, MAX_X0L))
+                low_L = numpyro.sample("low_L", dist.Uniform(-0.99, 0.99))
+                if FIX_K == False:
+                    # kL = numpyro.sample("kL", dist.Uniform(MIN_KL, MAX_KL))
+                    log_kL = numpyro.sample("log_kL", dist.Uniform(jnp.log(MIN_KL), jnp.log(MAX_KL)))
+                    kL = numpyro.deterministic("kL", jnp.exp(log_kL))
+                else:
+                    kL = 8.0
+            else:
+                x0L, kL, low_L = 0.0, 0.0, 0.0
 
             if USE_REDSHIFT:
                 x0z = numpyro.sample("x0z", dist.Uniform(MIN_X0Z, MAX_X0Z))
@@ -1039,26 +1076,31 @@ def run_mcmc(
         def model(catalogs, wgplus_obs, wgplus_cov):
 
             # force low_c < high_c
+            x0c = numpyro.sample("x0c", dist.Uniform(MIN_X0C, MAX_X0C))
             low_c = numpyro.sample("low_c", dist.Uniform(-0.99, 0.99))
             frac_c = numpyro.sample("frac_c", dist.Uniform(0.0, 1.0))
             high_c = numpyro.deterministic("high_c", low_c + (0.99 - low_c) * frac_c)
             numpyro.factor("uniform_triangle", jnp.log(0.99 - low_c))   # makes p(low_c, high_c) uniform on low_c < high_c
             # low_c = numpyro.sample("low_c", dist.Uniform(0.01, 0.99))
             # high_c = numpyro.sample("high_c", dist.Uniform(0.01, 0.99))
-
-            x0c = numpyro.sample("x0c", dist.Uniform(MIN_X0C, MAX_X0C))
-            x0L = numpyro.sample("x0L", dist.Uniform(MIN_X0L, MAX_X0L))
-            low_L = numpyro.sample("low_L", dist.Uniform(-0.99, 0.99))
-
             if FIX_K == False:
                 # kc = numpyro.sample("kc", dist.Uniform(MIN_KC, MAX_KC))
                 log_kc = numpyro.sample("log_kc", dist.Uniform(jnp.log(MIN_KC), jnp.log(MAX_KC)))
                 kc = numpyro.deterministic("kc", jnp.exp(log_kc))
-                # kL = numpyro.sample("kL", dist.Uniform(MIN_KL, MAX_KL))
-                log_kL = numpyro.sample("log_kL", dist.Uniform(jnp.log(MIN_KL), jnp.log(MAX_KL)))
-                kL = numpyro.deterministic("kL", jnp.exp(log_kL))
             else:
-                kc, kL = 8.0, 8.0
+                kc = 8.0
+
+            if USE_LUMINOSITY:
+                x0L = numpyro.sample("x0L", dist.Uniform(MIN_X0L, MAX_X0L))
+                low_L = numpyro.sample("low_L", dist.Uniform(-0.99, 0.99))
+                if FIX_K == False:
+                    # kL = numpyro.sample("kL", dist.Uniform(MIN_KL, MAX_KL))
+                    log_kL = numpyro.sample("log_kL", dist.Uniform(jnp.log(MIN_KL), jnp.log(MAX_KL)))
+                    kL = numpyro.deterministic("kL", jnp.exp(log_kL))
+                else:
+                    kL = 8.0
+            else:
+                x0L, kL, low_L = 0.0, 0.0, 0.0
 
             if USE_REDSHIFT:
                 x0z = numpyro.sample("x0z", dist.Uniform(MIN_X0Z, MAX_X0Z))
@@ -1171,24 +1213,36 @@ def main():
 
     # Get samples
     samples = mcmc.get_samples()
-    x0c_samples = np.array(samples["x0c"])
-    low_c_samples = np.array(samples["low_c"])
-    high_c_samples = np.array(samples["high_c"])
-    x0L_samples = np.array(samples["x0L"])
-    low_L_samples = np.array(samples["low_L"])
-    if USE_REDSHIFT and FIX_K == False:
-        kc_samples = np.array(samples["kc"])
-        kL_samples = np.array(samples["kL"])
-        x0z_samples = np.array(samples["x0z"])
-        kz_samples = np.array(samples["kz"])
-        low_z_samples = np.array(samples["low_z"])
-    elif USE_REDSHIFT:
-        x0z_samples = np.array(samples["x0z"])
-        low_z_samples = np.array(samples["low_z"])
-    elif FIX_K==False:
-        kc_samples = np.array(samples["kc"])
-        kL_samples = np.array(samples["kL"])
+    vars_samples = []
+    vars_names = []
 
+    vars_samples.append(np.array(samples["x0c"]))
+    vars_names.append('x0c')
+    if FIX_K==False:
+        vars_samples.append(np.array(samples["kc"]))
+        vars_names.append('kc')
+    vars_samples.append(np.array(samples["low_c"]))
+    vars_names.append('low_c')
+    vars_samples.append(np.array(samples["high_c"]))
+    vars_names.append('high_c')
+
+    if USE_LUMINOSITY:
+        vars_samples.append(np.array(samples["x0L"]))
+        vars_names.append('x0L')
+        if FIX_K==False:
+            vars_samples.append(np.array(samples["kL"]))
+            vars_names.append('kL')
+        vars_samples.append(np.array(samples["low_L"]))
+        vars_names.append('low_L')
+
+    if USE_REDSHIFT:
+        vars_samples.append(np.array(samples["x0z"]))
+        vars_names.append('x0z')
+        if FIX_K==False:
+            vars_samples.append(np.array(samples["kz"]))
+            vars_names.append('kz')
+        vars_samples.append(np.array(samples["low_z"]))
+        vars_names.append('low_z')
 
     # Print summary
     mcmc.print_summary()
@@ -1206,21 +1260,6 @@ def main():
     print("\n" + "=" * 80)
     print("Posterior Summary")
     print("=" * 80)
-
-    if USE_REDSHIFT and FIX_K==False:
-        vars_samples = [x0c_samples, kc_samples, low_c_samples, high_c_samples, x0L_samples, kL_samples, low_L_samples,
-                        x0z_samples, kz_samples, low_z_samples]
-        vars_names = ['x0c', 'kc', 'low_c', 'high_c', 'x0L', 'kL', 'low_L', 'x0z', 'kz', 'low_z']
-    elif USE_REDSHIFT:
-            vars_samples = [x0c_samples, low_c_samples, high_c_samples, x0L_samples, low_L_samples,
-                            x0z_samples, low_z_samples]
-            vars_names = ['x0c', 'low_c', 'high_c', 'x0L', 'low_L', 'x0z', 'low_z']
-    elif FIX_K == False:
-        vars_samples = [x0c_samples, kc_samples, low_c_samples, high_c_samples, x0L_samples, kL_samples, low_L_samples]
-        vars_names = ['x0c', 'kc', 'low_c', 'high_c', 'x0L', 'kL', 'low_L']
-    else:
-        vars_samples = [x0c_samples, low_c_samples, high_c_samples, x0L_samples, low_L_samples]
-        vars_names = ['x0c', 'low_c', 'high_c', 'x0L', 'low_L']
     
     means = [0]*len(vars_samples)
     stds = [0]*len(vars_samples)
@@ -1281,59 +1320,59 @@ if __name__ == "__main__":
 
 
     ### TESTING STUFF ###
-    '''
-
-    catalogs = [0]*len(dataset_names)
-    for i, dataset_name in enumerate(dataset_names):
-        catalogs[i] = OPT_CATALOG[dataset_name]
-
-    # for name in dataset_names:
-    #     c = OPT_CATALOG[name]
-    #     ug = np.asarray(c["pos"]).mean(0); ur = np.asarray(c["pos_rand"]).mean(0)
-    #     ang = np.degrees(np.arccos(ug @ ur / np.linalg.norm(ug) / np.linalg.norm(ur)))
-    #     print(f"{name:28s} angle between galaxy and random mean directions: {ang:.1f} deg")
-        
-    guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
-    svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
-    res = svi.run(jran.PRNGKey(1), 500, catalogs, WGP_TARGET_JAX, WGP_COV_JAX, stable_update=True)
-    map_params = guide.median(res.params)
-    print("final loss:", res.losses[-1])
-    print("SVI fit:")
-    print(map_params)
-
-    # # try adding model covariance
-    seed = 12345
-    model_std = model_noise(map_params, catalogs)
-    WGP_COV_TOT = jnp.asarray(WGPLUS_COV + np.diag(model_std ** 2) + 1e-10 * np.eye(N_BINS))
-
-    guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
-    svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
-    res = svi.run(jran.PRNGKey(1), 800, catalogs, WGP_TARGET_JAX, WGP_COV_TOT, stable_update=True)
-    map_params = guide.median(res.params)
-    print("final loss:", res.losses[-1])
-    print("SVI fit:")
-    print(map_params)
-
-    sigma_tot = np.sqrt(np.diag(np.asarray(WGP_COV_TOT)))
     
-    def chi2_at(p, seed=12345):
-        pred = np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
-            cat, p["x0c"], p["kc"], p["low_c"], p["high_c"], p["x0L"], p["kL"], p["low_L"],
-            p["x0z"], p["kz"], p["low_z"], seed)) for cat in catalogs])
-        return pred, ((pred - WGPLUS_TARGET) / sigma_tot) ** 2
 
-    manual = dict(x0c=1.0, kc=5.87, low_c=0.349, high_c=0.99, x0L=-0.407, kL=6.66, low_L=0.31,
-                #   x0z=0.0, kz=0.0, low_z=0.0)
-                x0z=0.85, kz=-8.06, low_z=0.416)           # hand-tuned values ("high")
-    fitted = dict(x0c=map_params['x0c'], kc=np.exp(map_params['log_kc']), low_c=map_params['low_c'], 
-                  high_c=(map_params["low_c"] + (0.99 - map_params["low_c"]) * map_params["frac_c"]), 
-                  x0L=map_params['x0L'], kL=np.exp(map_params['log_kL']), low_L=map_params['low_L'], 
-                #   x0z=0.0, kz=0.0, low_z=0.0) 
-                  x0z=map_params['x0z'], kz=map_params['kz'], low_z=map_params['low_z'])              # SVI result
+    # catalogs = [0]*len(dataset_names)
+    # for i, dataset_name in enumerate(dataset_names):
+    #     catalogs[i] = OPT_CATALOG[dataset_name]
 
-    seeds = [12345]#, 22345, 32345, 42345]
-    preds = np.stack([chi2_at(manual, s)[0] for s in seeds])
-    preds_fit = np.stack([chi2_at(fitted, s)[0] for s in seeds])
+    # # for name in dataset_names:
+    # #     c = OPT_CATALOG[name]
+    # #     ug = np.asarray(c["pos"]).mean(0); ur = np.asarray(c["pos_rand"]).mean(0)
+    # #     ang = np.degrees(np.arccos(ug @ ur / np.linalg.norm(ug) / np.linalg.norm(ur)))
+    # #     print(f"{name:28s} angle between galaxy and random mean directions: {ang:.1f} deg")
+        
+    # guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
+    # svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
+    # res = svi.run(jran.PRNGKey(1), 500, catalogs, WGP_TARGET_JAX, WGP_COV_JAX, stable_update=True)
+    # map_params = guide.median(res.params)
+    # print("final loss:", res.losses[-1])
+    # print("SVI fit:")
+    # print(map_params)
+
+    # # # try adding model covariance
+    # seed = 12345
+    # model_std = model_noise(map_params, catalogs)
+    # WGP_COV_TOT = jnp.asarray(WGPLUS_COV + np.diag(model_std ** 2) + 1e-10 * np.eye(N_BINS))
+
+    # guide = AutoDelta(model_test, init_loc_fn=init_to_uniform)
+    # svi = SVI(model_test, guide, numpyro.optim.Adam(1e-2), Trace_ELBO())
+    # res = svi.run(jran.PRNGKey(1), 800, catalogs, WGP_TARGET_JAX, WGP_COV_TOT, stable_update=True)
+    # map_params = guide.median(res.params)
+    # print("final loss:", res.losses[-1])
+    # print("SVI fit:")
+    # print(map_params)
+
+    # sigma_tot = np.sqrt(np.diag(np.asarray(WGP_COV_TOT)))
+    
+    # def chi2_at(p, seed=12345):
+    #     pred = np.concatenate([np.asarray(compute_wgplus_at_params_multi_key(
+    #         cat, p["x0c"], p["kc"], p["low_c"], p["high_c"], p["x0L"], p["kL"], p["low_L"],
+    #         p["x0z"], p["kz"], p["low_z"], seed)) for cat in catalogs])
+    #     return pred, ((pred - WGPLUS_TARGET) / sigma_tot) ** 2
+
+    # manual = dict(x0c=1.0, kc=5.87, low_c=0.349, high_c=0.99, x0L=-0.407, kL=6.66, low_L=0.31,
+    #                x0z=0.0, kz=0.0, low_z=0.0)
+    #             # x0z=0.85, kz=-8.06, low_z=0.416)           # hand-tuned values ("high")
+    # fitted = dict(x0c=map_params['x0c'], kc=np.exp(map_params['log_kc']), low_c=map_params['low_c'], 
+    #               high_c=(map_params["low_c"] + (0.99 - map_params["low_c"]) * map_params["frac_c"]), 
+    #               x0L=map_params['x0L'], kL=np.exp(map_params['log_kL']), low_L=map_params['low_L'], 
+    #               x0z=0.0, kz=0.0, low_z=0.0) 
+    #             #   x0z=map_params['x0z'], kz=map_params['kz'], low_z=map_params['low_z'])              # SVI result
+
+    # seeds = [12345]#, 22345, 32345, 42345]
+    # preds = np.stack([chi2_at(manual, s)[0] for s in seeds])
+    # preds_fit = np.stack([chi2_at(fitted, s)[0] for s in seeds])
 
     # fig, axes = plt.subplots(1, len(dataset_names), figsize=(4 * len(dataset_names), 3.5))
     # for d, ax in enumerate(axes):
@@ -1344,21 +1383,21 @@ if __name__ == "__main__":
     #         ax.plot(RP_TARGET[sl], RP_TARGET[sl] * preds_fit[k, sl], lw=1, label='model-fit')
     #     # ax.plot(RP_TARGET[sl], RP_TARGET[sl] * preds[:, sl].mean(0), "k", lw=2, label="mean")
     #     ax.set_xscale("log"); ax.set_title(dataset_names[d])
-    # # axes[0].legend(fontsize=7); 
-    # plt.tight_layout(); plt.savefig("check_n20.png", dpi=120)
+    # axes[0].legend(fontsize=7); 
+    # plt.tight_layout(); plt.savefig("check_n10.png", dpi=120)
 
-    for label, p in [("manual", manual), ("fitted", fitted)]:
-        pred, r2 = chi2_at(p)
-        np.save(label+'_pred_wgp.npy', pred)
-        np.save(label+'_pred_sigma_tot.npy', sigma_tot)
-        np.save('pred_rp.npy', RP_TARGET)
-        per_ds = [r2[d * length:(d + 1) * length].sum() for d in range(len(dataset_names))]
-        other_seeds = [np.sum(chi2_at(p, s)[1]) for s in (1000, 2000, 3000)]
-        print(f"{label}: chi2 = {r2.sum():.1f}   per dataset: {np.round(per_ds, 1)}   "
-            f"other seeds: {np.round(other_seeds, 1)}")
+    # for label, p in [("manual", manual), ("fitted", fitted)]:
+    #     pred, r2 = chi2_at(p)
+    #     np.save(label+'_pred_wgp.npy', pred)
+    #     np.save(label+'_pred_sigma_tot.npy', sigma_tot)
+    #     np.save('pred_rp.npy', RP_TARGET)
+    #     per_ds = [r2[d * length:(d + 1) * length].sum() for d in range(len(dataset_names))]
+    #     other_seeds = [np.sum(chi2_at(p, s)[1]) for s in (1000, 2000, 3000)]
+    #     print(f"{label}: chi2 = {r2.sum():.1f}   per dataset: {np.round(per_ds, 1)}   "
+    #         f"other seeds: {np.round(other_seeds, 1)}")
         
 
-    '''
+
 
 
         
