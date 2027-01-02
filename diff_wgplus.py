@@ -96,8 +96,6 @@ def align_and_project_jax(key, data, mu, west, ncp):
                             halo_axisA_z[ci], mu[ci], prim_gal_axis="A")
     sat_axes = align_radially(k_sat, halo_x[si], halo_y[si], halo_z[si],
                             x[si], y[si], z[si], mu[si], Lbox, prim_gal_axis="A")
-    sat_axes.block_until_ready()
-    cen_axes.block_until_ready()
     print("align time: {0:.3f} seconds".format(time.time() - start))
 
     n = x.shape[0]
@@ -1076,7 +1074,7 @@ if __name__ == "__main__":
     for dataset_name in dataset_names:
 
         niter = 10
-        diffsky_data_dir = "/scratch/i.reed/diffsky_sdss_catalogs/sdss_new_catalogs/"
+        diffsky_data_dir = "/scratch/i.reed/diffsky_sdss_catalogs/sdss_catalogs_100k/"
         survey_results_dir = '/home/i.reed/wgplus_frompapers/'
 
         cosmo = Cosmology.read(diffsky_data_dir + "cosmo.ecsv", format="ascii.ecsv")

@@ -27,7 +27,7 @@ from astropy.cosmology import Cosmology
 from randoms_coords_fns import get_randoms
 from sigmoid_alignment_strength_jax import compound_sigmoid
 import h5py
-from intrinsic_alignment_jax_JX import align_to_halo, align_radially
+from intrinsic_alignment_jax_JX import align_to_halo, align_radially, sample_watson_orientations
 from projection_jax import project_shape_to_sky, project_NCP, project_shape_fast
 
 # from numpyro.infer.util import initialize_model
@@ -1316,15 +1316,56 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # main()
 
 
     ### TESTING STUFF ###
     
+    catalogs = [0]*len(dataset_names)
+    for i, dataset_name in enumerate(dataset_names):
+        catalogs[i] = OPT_CATALOG[dataset_name]
 
-    # catalogs = [0]*len(dataset_names)
-    # for i, dataset_name in enumerate(dataset_names):
-    #     catalogs[i] = OPT_CATALOG[dataset_name]
+
+
+    #### LOOKING FOR NAN IN ALIGNMENT FUNCTIONS
+
+    # jax.config.update("jax_debug_nans", True)
+
+    # catalog = catalogs[0]
+    # key = jran.PRNGKey(0)
+    # ref = catalog["halo_axisA_x"][:1000]  # or build (N,3) ref dirs
+    # ref_dirs = jnp.stack([catalog["halo_axisA_x"], catalog["halo_axisA_y"],
+    #                     catalog["halo_axisA_z"]], -1)[:1000]
+
+    # def f(mu):
+    #     n = sample_watson_orientations(key, ref_dirs, mu)
+    #     return jnp.sum(n[:, 0]**2)          # any smooth scalar of the output
+
+    # for m in [-0.5, -0.1, 0.1, 0.5, 0.9, 0.95]:
+    #     mu = jnp.full(ref_dirs.shape[0], m)
+    #     print(m, jax.grad(f)(mu))
+
+    # rng = np.random.default_rng()
+    # mu = rng.uniform(low=-0.99, high=0.99, size=ref_dirs.shape[0])
+    # print('random', jax.grad(f)(mu))
+
+
+    jax.config.update("jax_debug_nans", False)
+
+    N = 3000
+    mu = jnp.linspace(-0.999, 0.999, N)
+    ref_dirs = jnp.tile(jnp.array([0.0, 0.0, 1.0]), (N, 1))
+    key = jran.PRNGKey(0)
+
+    g = jax.grad(lambda m: jnp.sum(sample_watson_orientations(key, ref_dirs, m)[:, 2]**2))(mu)
+    bad = ~jnp.isfinite(g)
+    print("NaN/inf fraction:", bad.mean())
+    print("mu values with bad grads:", mu[bad][:10], "...", mu[bad][-10:])
+
+
+
+
+
 
     # # for name in dataset_names:
     # #     c = OPT_CATALOG[name]
